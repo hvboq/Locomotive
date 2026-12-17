@@ -1,0 +1,601 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::str::FromStr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
+
+use crate::error::AppError;
+use crate::models::PlayerProfile;
+
+pub const OK_TTL_SECS: i64 = 30 * 86_400;
+pub const DISCOUNT_TTL_SECS: i64 = 86_400;
+pub const NO_SCORE_TTL_SECS: i64 = 7 * 86_400;
+pub const PLAYER_TTL_SECS: i64 = 3_600;
+pub const CURRENT_OVERVIEW_VERSION: i64 = 1;
+
+#[derive(Debug, Clone)]
+pub struct Db {
+    pool: SqlitePool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedMetacritic {
+    pub app_id: u32,
+    pub metacritic_score: Option<u8>,
+    pub metacritic_url: Option<String>,
+    pub genres: Vec<String>,
+    pub release_date: Option<String>,
+    pub short_description: Option<String>,
+    pub is_free: Option<bool>,
+    pub price_formatted: Option<String>,
+    pub price_initial_formatted: Option<String>,
+    pub price_final_cents: Option<i64>,
+    pub discount_percent: Option<u8>,
+    pub overview_version: i64,
+    pub fetch_status: String,
+    pub fetched_at: i64,
+}
+
+pub fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl Db {
+    /// Connect to SQLite (creating parent directories and schema if needed).
+    pub async fn connect(database_path: &str) -> Result<Self, AppError> {
+        let is_memory = database_path == ":memory:";
+        if !is_memory {
+            if let Some(parent) = Path::new(database_path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        AppError::Internal(format!("데이터베이스 디렉터리를 생성할 수 없습니다: {e}"))
+                    })?;
+                }
+            }
+        }
+
+        let connect_options = if is_memory {
+            SqliteConnectOptions::from_str("sqlite::memory:")
+                .map_err(|e| AppError::Internal(format!("SQLite 설정 오류: {e}")))?
+                .busy_timeout(Duration::from_secs(5))
+        } else {
+            SqliteConnectOptions::new()
+                .filename(database_path)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Wal)
+                .busy_timeout(Duration::from_secs(5))
+        };
+
+        let max_connections = if is_memory { 1 } else { 5 };
+        let pool = SqlitePoolOptions::new()
+            .max_connections(max_connections)
+            .connect_with(connect_options)
+            .await
+            .map_err(|e| AppError::Internal(format!("SQLite 연결 실패: {e}")))?;
+
+        let db = Self { pool };
+        db.init_schema().await?;
+        Ok(db)
+    }
+
+    async fn init_schema(&self) -> Result<(), AppError> {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS metacritic_cache (
+                app_id INTEGER PRIMARY KEY,
+                metacritic_score INTEGER,
+                metacritic_url TEXT,
+                genres_json TEXT NOT NULL DEFAULT '[]',
+                release_date TEXT,
+                short_description TEXT,
+                is_free INTEGER,
+                price_formatted TEXT,
+                price_initial_formatted TEXT,
+                price_final_cents INTEGER,
+                discount_percent INTEGER,
+                overview_version INTEGER NOT NULL DEFAULT 0,
+                fetch_status TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("metacritic_cache 테이블 생성 실패: {e}")))?;
+
+        let column_rows = sqlx::query("PRAGMA table_info(metacritic_cache)")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("metacritic_cache 스키마 조회 실패: {e}")))?;
+
+        let existing_columns: std::collections::HashSet<String> = column_rows
+            .iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect();
+
+        let migrations: &[(&str, &str)] = &[
+            ("short_description", "TEXT"),
+            ("is_free", "INTEGER"),
+            ("price_formatted", "TEXT"),
+            ("price_initial_formatted", "TEXT"),
+            ("price_final_cents", "INTEGER"),
+            ("discount_percent", "INTEGER"),
+            ("overview_version", "INTEGER NOT NULL DEFAULT 0"),
+        ];
+
+        for &(col_name, col_type) in migrations {
+            if !existing_columns.contains(col_name) {
+                let sql = format!("ALTER TABLE metacritic_cache ADD COLUMN {col_name} {col_type}");
+                sqlx::query(&sql)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|e| {
+                        AppError::Internal(format!(
+                            "metacritic_cache 컬럼({col_name}) 마이그레이션 실패: {e}"
+                        ))
+                    })?;
+            }
+        }
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS player_cache (
+                steam_id TEXT PRIMARY KEY,
+                persona_name TEXT NOT NULL,
+                avatar_url TEXT NOT NULL,
+                profile_url TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("player_cache 테이블 생성 실패: {e}")))?;
+
+        Ok(())
+    }
+
+    /// Fetch non-expired cached Metacritic entries in chunks of 500 to stay well below SQLite's bind limit.
+    pub async fn get_cached_metacritic_batch(
+        &self,
+        app_ids: &[u32],
+        now: i64,
+    ) -> Result<HashMap<u32, CachedMetacritic>, AppError> {
+        let mut results = HashMap::new();
+        if app_ids.is_empty() {
+            return Ok(results);
+        }
+
+        for chunk in app_ids.chunks(500) {
+            let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+                "SELECT app_id, metacritic_score, metacritic_url, genres_json, release_date, short_description, is_free, price_formatted, price_initial_formatted, price_final_cents, discount_percent, overview_version, fetch_status, fetched_at FROM metacritic_cache WHERE app_id IN (",
+            );
+            let mut separated = qb.separated(", ");
+            for &app_id in chunk {
+                separated.push_bind(i64::from(app_id));
+            }
+            separated.push_unseparated(")");
+
+            let rows = qb
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| AppError::Internal(format!("메타크리틱 캐시 조회 실패: {e}")))?;
+
+            for row in rows {
+                let app_id_raw: i64 = row.get("app_id");
+                let Ok(app_id) = u32::try_from(app_id_raw) else {
+                    continue;
+                };
+                let overview_version: i64 = row.get("overview_version");
+                if overview_version < CURRENT_OVERVIEW_VERSION {
+                    continue;
+                }
+
+                let fetch_status: String = row.get("fetch_status");
+                let fetched_at: i64 = row.get("fetched_at");
+                let discount_raw: Option<i64> = row.get("discount_percent");
+                let discount_percent = discount_raw.and_then(|d| u8::try_from(d).ok());
+                let ttl = if discount_percent.unwrap_or(0) > 0 {
+                    DISCOUNT_TTL_SECS
+                } else if fetch_status == "ok" {
+                    OK_TTL_SECS
+                } else {
+                    NO_SCORE_TTL_SECS
+                };
+
+                if now - fetched_at > ttl {
+                    continue;
+                }
+
+                let score_raw: Option<i64> = row.get("metacritic_score");
+                let metacritic_score = score_raw.and_then(|s| u8::try_from(s).ok());
+                let metacritic_url: Option<String> = row.get("metacritic_url");
+                let genres_json: String = row.get("genres_json");
+                let genres: Vec<String> =
+                    serde_json::from_str(&genres_json).unwrap_or_default();
+                let release_date: Option<String> = row.get("release_date");
+                let short_description: Option<String> = row.get("short_description");
+                let is_free_raw: Option<i64> = row.get("is_free");
+                let is_free = is_free_raw.map(|v| v != 0);
+                let price_formatted: Option<String> = row.get("price_formatted");
+                let price_initial_formatted: Option<String> = row.get("price_initial_formatted");
+                let price_final_cents: Option<i64> = row.get("price_final_cents");
+
+                results.insert(
+                    app_id,
+                    CachedMetacritic {
+                        app_id,
+                        metacritic_score,
+                        metacritic_url,
+                        genres,
+                        release_date,
+                        short_description,
+                        is_free,
+                        price_formatted,
+                        price_initial_formatted,
+                        price_final_cents,
+                        discount_percent,
+                        overview_version,
+                        fetch_status,
+                        fetched_at,
+                    },
+                );
+            }
+        }
+
+        Ok(results)
+    }
+
+    pub async fn upsert_metacritic(&self, entry: &CachedMetacritic) -> Result<(), AppError> {
+        let genres_json = serde_json::to_string(&entry.genres).unwrap_or_else(|_| "[]".to_string());
+        sqlx::query(
+            r#"
+            INSERT INTO metacritic_cache (
+                app_id,
+                metacritic_score,
+                metacritic_url,
+                genres_json,
+                release_date,
+                short_description,
+                is_free,
+                price_formatted,
+                price_initial_formatted,
+                price_final_cents,
+                discount_percent,
+                overview_version,
+                fetch_status,
+                fetched_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            ON CONFLICT(app_id) DO UPDATE SET
+                metacritic_score = excluded.metacritic_score,
+                metacritic_url = excluded.metacritic_url,
+                genres_json = excluded.genres_json,
+                release_date = excluded.release_date,
+                short_description = excluded.short_description,
+                is_free = excluded.is_free,
+                price_formatted = excluded.price_formatted,
+                price_initial_formatted = excluded.price_initial_formatted,
+                price_final_cents = excluded.price_final_cents,
+                discount_percent = excluded.discount_percent,
+                overview_version = excluded.overview_version,
+                fetch_status = excluded.fetch_status,
+                fetched_at = excluded.fetched_at
+            "#,
+        )
+        .bind(i64::from(entry.app_id))
+        .bind(entry.metacritic_score.map(i64::from))
+        .bind(&entry.metacritic_url)
+        .bind(genres_json)
+        .bind(&entry.release_date)
+        .bind(&entry.short_description)
+        .bind(entry.is_free.map(i64::from))
+        .bind(&entry.price_formatted)
+        .bind(&entry.price_initial_formatted)
+        .bind(entry.price_final_cents)
+        .bind(entry.discount_percent.map(i64::from))
+        .bind(entry.overview_version)
+        .bind(&entry.fetch_status)
+        .bind(entry.fetched_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("메타크리틱 캐시 저장 실패: {e}")))?;
+
+        Ok(())
+    }
+
+    pub async fn get_cached_player(
+        &self,
+        steam_id: &str,
+        now: i64,
+    ) -> Result<Option<PlayerProfile>, AppError> {
+        let row = sqlx::query(
+            r#"
+            SELECT steam_id, persona_name, avatar_url, profile_url, fetched_at
+            FROM player_cache
+            WHERE steam_id = ?1
+            "#,
+        )
+        .bind(steam_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("플레이어 캐시 조회 실패: {e}")))?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let fetched_at: i64 = row.get("fetched_at");
+        if now - fetched_at > PLAYER_TTL_SECS {
+            return Ok(None);
+        }
+
+        Ok(Some(PlayerProfile {
+            steam_id: row.get("steam_id"),
+            persona_name: row.get("persona_name"),
+            avatar_url: row.get("avatar_url"),
+            profile_url: row.get("profile_url"),
+            is_demo: false,
+        }))
+    }
+
+    pub async fn upsert_player(&self, player: &PlayerProfile, now: i64) -> Result<(), AppError> {
+        if player.is_demo {
+            return Ok(());
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO player_cache (steam_id, persona_name, avatar_url, profile_url, fetched_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(steam_id) DO UPDATE SET
+                persona_name = excluded.persona_name,
+                avatar_url = excluded.avatar_url,
+                profile_url = excluded.profile_url,
+                fetched_at = excluded.fetched_at
+            "#,
+        )
+        .bind(&player.steam_id)
+        .bind(&player.persona_name)
+        .bind(&player.avatar_url)
+        .bind(&player.profile_url)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("플레이어 캐시 저장 실패: {e}")))?;
+
+        Ok(())
+    }
+
+    pub async fn cache_stats(&self) -> Result<(i64, i64), AppError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                COUNT(*) AS total_cached,
+                COALESCE(SUM(CASE WHEN metacritic_score IS NOT NULL THEN 1 ELSE 0 END), 0) AS with_score
+            FROM metacritic_cache
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("캐시 통계 조회 실패: {e}")))?;
+
+        Ok((row.get("total_cached"), row.get("with_score")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cache_insert_batch_read_and_ttl_expiry() {
+        let db = Db::connect(":memory:").await.expect("connect in-memory db");
+        let now = 1_700_000_000;
+
+        let ok_entry = CachedMetacritic {
+            app_id: 620,
+            metacritic_score: Some(95),
+            metacritic_url: Some("https://www.metacritic.com/game/pc/portal-2".to_string()),
+            genres: vec!["액션".to_string(), "어드벤처".to_string()],
+            release_date: Some("2011년 4월 18일".to_string()),
+            short_description: Some("협동 퍼즐 어드벤처 게임".to_string()),
+            is_free: Some(false),
+            price_formatted: Some("₩ 11,000".to_string()),
+            price_initial_formatted: None,
+            price_final_cents: Some(1_100_000),
+            discount_percent: Some(0),
+            overview_version: CURRENT_OVERVIEW_VERSION,
+            fetch_status: "ok".to_string(),
+            fetched_at: now - 100,
+        };
+        let expired_no_score = CachedMetacritic {
+            app_id: 2923300,
+            metacritic_score: None,
+            metacritic_url: None,
+            genres: vec!["인디".to_string()],
+            release_date: Some("2024년 4월 23일".to_string()),
+            short_description: Some("바나나 클릭 게임".to_string()),
+            is_free: Some(true),
+            price_formatted: Some("무료".to_string()),
+            price_initial_formatted: None,
+            price_final_cents: Some(0),
+            discount_percent: Some(0),
+            overview_version: CURRENT_OVERVIEW_VERSION,
+            fetch_status: "no_score".to_string(),
+            fetched_at: now - NO_SCORE_TTL_SECS - 1,
+        };
+        let legacy_version_entry = CachedMetacritic {
+            app_id: 1245620,
+            metacritic_score: Some(94),
+            metacritic_url: None,
+            genres: vec!["RPG".to_string()],
+            release_date: None,
+            short_description: None,
+            is_free: None,
+            price_formatted: None,
+            price_initial_formatted: None,
+            price_final_cents: None,
+            discount_percent: None,
+            overview_version: 0,
+            fetch_status: "ok".to_string(),
+            fetched_at: now - 10,
+        };
+        let fresh_no_score = CachedMetacritic {
+            app_id: 1794680,
+            metacritic_score: None,
+            metacritic_url: None,
+            genres: vec!["액션".to_string()],
+            release_date: Some("2022년 10월 20일".to_string()),
+            short_description: Some("생존 로그라이트".to_string()),
+            is_free: Some(false),
+            price_formatted: Some("₩ 5,500".to_string()),
+            price_initial_formatted: None,
+            price_final_cents: Some(550_000),
+            discount_percent: Some(0),
+            overview_version: CURRENT_OVERVIEW_VERSION,
+            fetch_status: "no_score".to_string(),
+            fetched_at: now - 60,
+        };
+
+        db.upsert_metacritic(&ok_entry).await.expect("upsert ok");
+        db.upsert_metacritic(&expired_no_score)
+            .await
+            .expect("upsert expired");
+        db.upsert_metacritic(&legacy_version_entry)
+            .await
+            .expect("upsert legacy");
+        db.upsert_metacritic(&fresh_no_score)
+            .await
+            .expect("upsert fresh");
+
+        let batch = db
+            .get_cached_metacritic_batch(&[620, 2923300, 1245620, 1794680, 999999], now)
+            .await
+            .expect("batch fetch");
+
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch.get(&620), Some(&ok_entry));
+        assert_eq!(batch.get(&1794680), Some(&fresh_no_score));
+        assert!(!batch.contains_key(&2923300));
+        assert!(!batch.contains_key(&1245620));
+
+        let (total_cached, with_score) = db.cache_stats().await.expect("stats");
+        assert_eq!(total_cached, 4);
+        assert_eq!(with_score, 2);
+    }
+
+    #[tokio::test]
+    async fn discounted_entries_use_shorter_ttl() {
+        let db = Db::connect(":memory:").await.expect("connect in-memory db");
+        let now = 1_700_000_000;
+
+        let discounted_expired = CachedMetacritic {
+            app_id: 620,
+            metacritic_score: Some(95),
+            metacritic_url: None,
+            genres: vec!["액션".to_string()],
+            release_date: None,
+            short_description: None,
+            is_free: Some(false),
+            price_formatted: Some("₩ 2,200".to_string()),
+            price_initial_formatted: Some("₩ 11,000".to_string()),
+            price_final_cents: Some(220_000),
+            discount_percent: Some(80),
+            overview_version: CURRENT_OVERVIEW_VERSION,
+            fetch_status: "ok".to_string(),
+            fetched_at: now - DISCOUNT_TTL_SECS - 1,
+        };
+        let discounted_fresh = CachedMetacritic {
+            app_id: 1245620,
+            fetched_at: now - 3_600,
+            ..discounted_expired.clone()
+        };
+
+        db.upsert_metacritic(&discounted_expired)
+            .await
+            .expect("upsert expired discount");
+        db.upsert_metacritic(&discounted_fresh)
+            .await
+            .expect("upsert fresh discount");
+
+        let batch = db
+            .get_cached_metacritic_batch(&[620, 1245620], now)
+            .await
+            .expect("batch");
+        assert!(!batch.contains_key(&620));
+        assert!(batch.contains_key(&1245620));
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_v0_schema_and_caches_players() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap())
+            .await
+            .expect("raw sqlite");
+
+        sqlx::query(
+            r#"
+            CREATE TABLE metacritic_cache (
+                app_id INTEGER PRIMARY KEY,
+                metacritic_score INTEGER,
+                metacritic_url TEXT,
+                genres_json TEXT NOT NULL DEFAULT '[]',
+                release_date TEXT,
+                fetch_status TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .expect("create legacy table");
+
+        sqlx::query(
+            "INSERT INTO metacritic_cache (app_id, metacritic_score, fetch_status, fetched_at) VALUES (620, 95, 'ok', 1700000000)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert legacy row");
+
+        let db = Db { pool };
+        db.init_schema().await.expect("migrate schema");
+
+        // Legacy v0 row has overview_version = 0 so it is skipped until refreshed.
+        let batch = db
+            .get_cached_metacritic_batch(&[620], 1_700_000_010)
+            .await
+            .expect("query migrated table");
+        assert!(batch.is_empty());
+
+        // Player cache TTL check
+        let player = PlayerProfile {
+            steam_id: "76561198012345678".to_string(),
+            persona_name: "Tester".to_string(),
+            avatar_url: "https://example.com/a.jpg".to_string(),
+            profile_url: "https://steamcommunity.com/profiles/76561198012345678".to_string(),
+            is_demo: false,
+        };
+        let now = 1_700_000_000;
+        db.upsert_player(&player, now).await.expect("upsert player");
+        assert_eq!(
+            db.get_cached_player(&player.steam_id, now + 100)
+                .await
+                .expect("fresh player"),
+            Some(player.clone())
+        );
+        assert_eq!(
+            db.get_cached_player(&player.steam_id, now + PLAYER_TTL_SECS + 1)
+                .await
+                .expect("expired player"),
+            None
+        );
+    }
+}
