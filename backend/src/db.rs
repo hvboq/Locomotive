@@ -118,20 +118,40 @@ impl Db {
             .map(|r| r.get::<String, _>("name"))
             .collect();
 
-        let migrations: &[(&str, &str)] = &[
-            ("short_description", "TEXT"),
-            ("is_free", "INTEGER"),
-            ("price_formatted", "TEXT"),
-            ("price_initial_formatted", "TEXT"),
-            ("price_final_cents", "INTEGER"),
-            ("discount_percent", "INTEGER"),
-            ("overview_version", "INTEGER NOT NULL DEFAULT 0"),
+        let migrations: &[(&'static str, &'static str)] = &[
+            (
+                "short_description",
+                "ALTER TABLE metacritic_cache ADD COLUMN short_description TEXT",
+            ),
+            (
+                "is_free",
+                "ALTER TABLE metacritic_cache ADD COLUMN is_free INTEGER",
+            ),
+            (
+                "price_formatted",
+                "ALTER TABLE metacritic_cache ADD COLUMN price_formatted TEXT",
+            ),
+            (
+                "price_initial_formatted",
+                "ALTER TABLE metacritic_cache ADD COLUMN price_initial_formatted TEXT",
+            ),
+            (
+                "price_final_cents",
+                "ALTER TABLE metacritic_cache ADD COLUMN price_final_cents INTEGER",
+            ),
+            (
+                "discount_percent",
+                "ALTER TABLE metacritic_cache ADD COLUMN discount_percent INTEGER",
+            ),
+            (
+                "overview_version",
+                "ALTER TABLE metacritic_cache ADD COLUMN overview_version INTEGER NOT NULL DEFAULT 0",
+            ),
         ];
 
-        for &(col_name, col_type) in migrations {
+        for &(col_name, alter_sql) in migrations {
             if !existing_columns.contains(col_name) {
-                let sql = format!("ALTER TABLE metacritic_cache ADD COLUMN {col_name} {col_type}");
-                sqlx::query(&sql)
+                sqlx::query(alter_sql)
                     .execute(&self.pool)
                     .await
                     .map_err(|e| {
