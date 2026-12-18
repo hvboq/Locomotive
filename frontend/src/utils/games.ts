@@ -23,7 +23,7 @@ export interface GameFilterOptions {
   selectedGenre: string;
   onlyBookmarked: boolean;
   showHidden: boolean;
-  onlyHiddenGems?: boolean;
+  onlyHiddenGems: boolean;
   sortBy: SortOption;
   maxPlaytimeMins?: number;
 }
