@@ -23,7 +23,9 @@ pub fn is_valid_steam_id64(s: &str) -> bool {
 
 pub fn create_session_token(steam_id: &str, secret: &str, now: i64) -> Result<String, AppError> {
     if !is_valid_steam_id64(steam_id) {
-        return Err(AppError::BadRequest("유효하지 않은 SteamID64입니다.".to_string()));
+        return Err(AppError::BadRequest(
+            "유효하지 않은 SteamID64입니다.".to_string(),
+        ));
     }
     let expires_at = now + SESSION_TTL_SECS;
     let payload = format!("{steam_id}.{expires_at}");
@@ -134,7 +136,9 @@ pub fn validate_openid_callback_params(
 ) -> Result<String, AppError> {
     let mode = params.get("openid.mode").map(String::as_str).unwrap_or("");
     if mode == "cancel" {
-        return Err(AppError::Unauthorized("Steam 로그인이 취소되었습니다.".to_string()));
+        return Err(AppError::Unauthorized(
+            "Steam 로그인이 취소되었습니다.".to_string(),
+        ));
     }
     if mode != "id_res" {
         return Err(AppError::Unauthorized(
@@ -152,8 +156,10 @@ pub fn validate_openid_callback_params(
         ));
     }
 
-    let expected_return_to =
-        format!("{}/api/auth/steam/callback", public_url.trim_end_matches('/'));
+    let expected_return_to = format!(
+        "{}/api/auth/steam/callback",
+        public_url.trim_end_matches('/')
+    );
     let expected_url = Url::parse(&expected_return_to)
         .map_err(|e| AppError::Internal(format!("return_to URL 파싱 실패: {e}")))?;
 
@@ -289,7 +295,10 @@ mod tests {
     #[test]
     fn extract_steam_id_from_claimed_id_cases() {
         assert_eq!(
-            extract_steam_id_from_claimed_id("https://steamcommunity.com/openid/id/76561198012345678").as_deref(),
+            extract_steam_id_from_claimed_id(
+                "https://steamcommunity.com/openid/id/76561198012345678"
+            )
+            .as_deref(),
             Some("76561198012345678")
         );
         assert_eq!(
