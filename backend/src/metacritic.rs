@@ -18,6 +18,7 @@ use crate::steam::{SteamClient, SteamReviewSummary, StoreMetacriticFetch};
 
 const MAX_JOB_APP_IDS: usize = 2000;
 const JOB_TTL_SECS: u64 = 600;
+const MAX_PENDING_JOBS: usize = 100;
 const REQUEST_MIN_GAP_MS: u64 = 350;
 const MAX_CONCURRENT_REQUESTS: usize = 2;
 const MAX_RATE_LIMIT_RETRIES: usize = 2;
@@ -185,6 +186,15 @@ impl MetacriticJobManager {
         let mut jobs = self.jobs.write().await;
         let now = Instant::now();
         jobs.retain(|_, existing| now.duration_since(existing.created_at).as_secs() < JOB_TTL_SECS);
+        // Cap pending jobs: evict the oldest until there is room, then insert.
+        while jobs.len() >= MAX_PENDING_JOBS {
+            let oldest_id = jobs
+                .iter()
+                .min_by_key(|(_, job)| job.created_at)
+                .map(|(id, _)| id.clone())
+                .expect("job map is non-empty when at capacity");
+            jobs.remove(&oldest_id);
+        }
         jobs.insert(job_id.clone(), job);
 
         (job_id, total)
@@ -609,4 +619,60 @@ async fn send_json_event<T: serde::Serialize>(
     let json = serde_json::to_string(payload).map_err(|_| ())?;
     let event = Event::default().event(event_name).data(json);
     tx.send(Ok(event)).await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn create_job_dedups_app_ids_preserving_order() {
+        let manager = MetacriticJobManager::new();
+
+        let (job_id, total) = manager.create_job(vec![7, 3, 7, 9, 3, 11], false).await;
+        assert_eq!(total, 4);
+        let job = manager.get_job(&job_id).await.expect("job stored");
+        assert_eq!(job.app_ids, vec![7, 3, 9, 11]);
+        assert!(!job.force_refresh);
+
+        let (empty_id, empty_total) = manager.create_job(Vec::new(), true).await;
+        assert_eq!(empty_total, 0);
+        let empty_job = manager.get_job(&empty_id).await.expect("empty job stored");
+        assert!(empty_job.app_ids.is_empty());
+        assert!(empty_job.force_refresh);
+    }
+
+    #[tokio::test]
+    async fn create_job_evicts_oldest_job_when_pending_full() {
+        let manager = MetacriticJobManager::new();
+        let mut job_ids = Vec::new();
+        for i in 0..MAX_PENDING_JOBS {
+            // Distinct created_at values so eviction order is deterministic.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let (id, _) = manager.create_job(vec![i as u32], false).await;
+            job_ids.push(id);
+        }
+
+        // The map sits exactly at capacity right before the overflow insert.
+        for id in &job_ids {
+            assert!(manager.get_job(id).await.is_some());
+        }
+
+        let (overflow_id, _) = manager.create_job(vec![u32::MAX], false).await;
+        assert!(
+            manager.get_job(&job_ids[0]).await.is_none(),
+            "oldest job should be evicted"
+        );
+        assert!(
+            manager.get_job(&job_ids[1]).await.is_some(),
+            "second-oldest job should remain"
+        );
+        let mid = job_ids.len() / 2;
+        assert!(manager.get_job(&job_ids[mid]).await.is_some());
+        assert!(manager
+            .get_job(&job_ids[MAX_PENDING_JOBS - 1])
+            .await
+            .is_some());
+        assert!(manager.get_job(&overflow_id).await.is_some());
+    }
 }
