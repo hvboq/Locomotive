@@ -15,6 +15,7 @@ import { formatLastPlayed, formatPlaytime } from '../format';
 import type { BacklogGame } from '../types';
 import { GameThumbnail } from './GameThumbnail';
 import { PriceTag } from './PriceTag';
+import { ReviewAndPlatformBadges } from './ReviewAndPlatformBadges';
 import { ScoreBadge } from './ScoreBadge';
 
 interface GameDetailModalProps {
@@ -153,6 +154,15 @@ export function GameDetailModal({
                   마지막 플레이: {lastPlayedLabel}
                 </span>
               )}
+            </div>
+
+            <div className="mt-2.5">
+              <ReviewAndPlatformBadges
+                reviewPercent={game.steam_review_percent}
+                reviewCount={game.steam_review_count}
+                reviewLabel={game.steam_review_label}
+                platforms={game.platforms}
+              />
             </div>
           </div>
 
