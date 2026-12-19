@@ -1,0 +1,192 @@
+name: CD
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  build-and-push:
+    name: Build & Push Docker Image (linux/amd64)
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      sha_tag: ${{ steps.meta.outputs.sha_tag }}
+      image_ref: ${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - id: meta
+        name: Compute image metadata
+        env:
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=sha-${TARGET_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to Windows Home Server
+    needs: build-and-push
+    if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    timeout-minutes: 15
+    runs-on: [self-hosted, windows, X64]
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE_REPO: ${{ needs.build-and-push.outputs.image }}
+      IMAGE_REF: ${{ needs.build-and-push.outputs.image_ref }}
+      DEPLOY_ENV_FILE: ${{ vars.DEPLOY_ENV_FILE || 'C:\locomotive\.env' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+          sparse-checkout: docker-compose.prod.yml
+          sparse-checkout-cone-mode: false
+
+      - name: Login to GHCR
+        shell: powershell
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path -LiteralPath $env:DEPLOY_ENV_FILE)) {
+            throw "Env file not found: $env:DEPLOY_ENV_FILE"
+          }
+          $ErrorActionPreference = "Continue"
+          $env:GHCR_TOKEN | docker login ghcr.io -u $env:GHCR_USER --password-stdin
+          if ($LASTEXITCODE -ne 0) {
+            throw "docker login failed (exit $LASTEXITCODE)"
+          }
+
+      - name: Pull, deploy & health check
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          $prevContainer = (docker compose -f docker-compose.prod.yml --env-file $env:DEPLOY_ENV_FILE ps -q app 2>$null | Select-Object -First 1)
+          $prevImage = $null
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($prevContainer)) {
+            $inspected = docker inspect --format '{{.Config.Image}}' $prevContainer.Trim() 2>$null
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($inspected)) {
+              $prevImage = $inspected.Trim()
+            }
+          }
+
+          $env:APP_IMAGE = $env:IMAGE_REF
+          docker compose -f docker-compose.prod.yml --env-file $env:DEPLOY_ENV_FILE pull
+          if ($LASTEXITCODE -ne 0) {
+            throw "docker compose pull failed (exit $LASTEXITCODE)"
+          }
+
+          docker compose -f docker-compose.prod.yml --env-file $env:DEPLOY_ENV_FILE up -d --remove-orphans
+          if ($LASTEXITCODE -ne 0) {
+            throw "docker compose up failed (exit $LASTEXITCODE)"
+          }
+
+          $healthy = $false
+          for ($i = 1; $i -le 15; $i++) {
+            try {
+              $res = Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:3001/api/health" -TimeoutSec 5 -ErrorAction Stop
+              if ($res.ok -eq $true) {
+                $healthy = $true
+                Write-Host "Health check passed on attempt $i"
+                break
+              }
+            } catch {
+              Write-Host "Waiting for backend (attempt $i/15)..."
+            }
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not $healthy) {
+            docker compose -f docker-compose.prod.yml --env-file $env:DEPLOY_ENV_FILE logs --tail=50 app
+            if (-not [string]::IsNullOrWhiteSpace($prevImage) -and $prevImage -ne $env:IMAGE_REF) {
+              Write-Warning "Health check failed; rolling back app to $prevImage"
+              $env:APP_IMAGE = $prevImage
+              docker compose -f docker-compose.prod.yml --env-file $env:DEPLOY_ENV_FILE up -d --no-build --remove-orphans app
+              if ($LASTEXITCODE -eq 0) {
+                Write-Warning "Rollback command succeeded for $prevImage"
+              } else {
+                Write-Warning "Rollback command failed (exit $LASTEXITCODE) for $prevImage"
+              }
+            }
+            throw "Backend health check failed at http://127.0.0.1:3001/api/health"
+          }
+
+      - name: Clean up old app images & logout
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          $activeImageId = $null
+          if (Test-Path -LiteralPath $env:DEPLOY_ENV_FILE) {
+            $activeContainer = (docker compose -f docker-compose.prod.yml --env-file $env:DEPLOY_ENV_FILE ps -q app 2>$null | Select-Object -First 1)
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($activeContainer)) {
+              $inspectedId = docker inspect --format '{{.Image}}' $activeContainer.Trim() 2>$null
+              if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($inspectedId)) {
+                $activeImageId = $inspectedId.Trim()
+              }
+            }
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($activeImageId) -and -not [string]::IsNullOrWhiteSpace($env:IMAGE_REPO)) {
+            $rawIds = docker image ls --no-trunc --format '{{.ID}}' $env:IMAGE_REPO 2>$null
+            if ($LASTEXITCODE -eq 0 -and $null -ne $rawIds) {
+              $imageIds = @($rawIds | Select-Object -Unique)
+              foreach ($id in $imageIds) {
+                if (-not [string]::IsNullOrWhiteSpace($id) -and $id.Trim() -ne $activeImageId) {
+                  docker image rm $id.Trim() 2>$null | Out-Null
+                }
+              }
+            }
+          }
+
+          docker image prune -f | Out-Null
+          docker logout ghcr.io | Out-Null
+          exit 0
