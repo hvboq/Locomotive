@@ -38,7 +38,7 @@ pub struct Db {
     pool: SqlitePool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CachedMetacritic {
     pub app_id: u32,
     pub metacritic_score: Option<u8>,
