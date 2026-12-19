@@ -2,6 +2,8 @@ import { useEffect } from 'react';
 import {
   Bookmark,
   Calendar,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   ExternalLink,
   Eye,
@@ -11,18 +13,24 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
-import { formatLastPlayed, formatPlaytime } from '../format';
-import type { BacklogGame } from '../types';
+import { formatDormantBadge, formatLastPlayed, formatPlaytime } from '../format';
+import type { BacklogCriteria, BacklogGame } from '../types';
 import { GameThumbnail } from './GameThumbnail';
 import { PriceTag } from './PriceTag';
+import { ReviewAndPlatformBadges } from './ReviewAndPlatformBadges';
 import { ScoreBadge } from './ScoreBadge';
 
 interface GameDetailModalProps {
   game: BacklogGame | null;
+  criteria?: BacklogCriteria;
+  currentIndex?: number;
+  totalCount?: number;
   isBookmarked: boolean;
   isHidden: boolean;
   isRefreshing: boolean;
   onClose: () => void;
+  onPrevGame?: () => void;
+  onNextGame?: () => void;
   onToggleBookmark: (appId: number) => void;
   onToggleHidden: (appId: number) => void;
   onRefreshSingle: (appId: number) => void;
@@ -31,10 +39,15 @@ interface GameDetailModalProps {
 
 export function GameDetailModal({
   game,
+  criteria,
+  currentIndex,
+  totalCount,
   isBookmarked,
   isHidden,
   isRefreshing,
   onClose,
+  onPrevGame,
+  onNextGame,
   onToggleBookmark,
   onToggleHidden,
   onRefreshSingle,
@@ -48,6 +61,27 @@ export function GameDetailModal({
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (
+        e.target instanceof HTMLElement &&
+        (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) || e.target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'ArrowLeft' && onPrevGame) {
+        e.preventDefault();
+        onPrevGame();
+      } else if (e.key === 'ArrowRight' && onNextGame) {
+        e.preventDefault();
+        onNextGame();
+      } else if (e.key === 'b' || e.key === 'B') {
+        e.preventDefault();
+        onToggleBookmark(game.app_id);
+      } else if (e.key === 'h' || e.key === 'H') {
+        e.preventDefault();
+        onToggleHidden(game.app_id);
       }
     };
     window.addEventListener('keydown', handleKey);
@@ -55,7 +89,7 @@ export function GameDetailModal({
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', handleKey);
     };
-  }, [game, onClose]);
+  }, [game, onClose, onPrevGame, onNextGame, onToggleBookmark, onToggleHidden]);
 
   if (!game) return null;
 
@@ -93,7 +127,7 @@ export function GameDetailModal({
                 className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold backdrop-blur-sm ${
                   game.playtime_forever === 0
                     ? 'border-sky-500/40 bg-sky-950/85 text-sky-300'
-                    : game.playtime_forever <= 60
+                    : game.playtime_forever <= (criteria?.max_playtime_mins ?? 60)
                       ? 'border-amber-500/40 bg-amber-950/85 text-amber-300'
                       : 'border-violet-500/40 bg-violet-950/85 text-violet-200'
                 }`}
@@ -104,7 +138,7 @@ export function GameDetailModal({
               {game.is_dormant_over_year && (
                 <span className="inline-flex items-center gap-1 rounded-full border border-violet-400/40 bg-violet-950/85 px-2.5 py-0.5 text-xs font-semibold text-violet-200 backdrop-blur-sm">
                   <History className="h-3.5 w-3.5" />
-                  1년+ 미접속
+                  {formatDormantBadge(criteria?.dormant_days, false)}
                 </span>
               )}
             </div>
@@ -154,6 +188,15 @@ export function GameDetailModal({
                 </span>
               )}
             </div>
+
+            <div className="mt-2.5">
+              <ReviewAndPlatformBadges
+                reviewPercent={game.steam_review_percent}
+                reviewCount={game.steam_review_count}
+                reviewLabel={game.steam_review_label}
+                platforms={game.platforms}
+              />
+            </div>
           </div>
 
           {game.genres.length > 0 && (
@@ -184,6 +227,42 @@ export function GameDetailModal({
                   : '등록된 게임 개요가 없습니다.')}
             </p>
           </div>
+
+          {typeof currentIndex === 'number' &&
+            currentIndex >= 0 &&
+            typeof totalCount === 'number' &&
+            totalCount > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-slate-950/50 px-3 py-2 text-xs text-slate-400">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    aria-label="이전 게임"
+                    disabled={!onPrevGame}
+                    onClick={() => onPrevGame?.()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-900 px-2 py-1 text-slate-200 transition hover:bg-slate-800 disabled:opacity-40"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                    이전
+                  </button>
+                  <span className="font-mono text-slate-300">
+                    {currentIndex + 1} / {totalCount}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="다음 게임"
+                    disabled={!onNextGame}
+                    onClick={() => onNextGame?.()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-900 px-2 py-1 text-slate-200 transition hover:bg-slate-800 disabled:opacity-40"
+                  >
+                    다음
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <span className="text-[11px] text-slate-500">
+                  ←/→ 이동 · B 보물함 · H 숨김 · ESC 닫기
+                </span>
+              </div>
+            )}
 
           <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-slate-800 pt-4">
             <div className="flex flex-wrap items-center gap-2">

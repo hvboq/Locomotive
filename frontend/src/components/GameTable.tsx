@@ -1,12 +1,14 @@
 import { Bookmark, ExternalLink, Eye, EyeOff, Play } from 'lucide-react';
-import { formatLastPlayed, formatPlaytime } from '../format';
-import type { BacklogGame } from '../types';
+import { formatDormantBadge, formatLastPlayed, formatPlaytime } from '../format';
+import type { BacklogCriteria, BacklogGame } from '../types';
 import { GameThumbnail } from './GameThumbnail';
 import { PriceTag } from './PriceTag';
+import { ReviewAndPlatformBadges } from './ReviewAndPlatformBadges';
 import { ScoreBadge } from './ScoreBadge';
 
 interface GameTableProps {
   games: BacklogGame[];
+  criteria?: BacklogCriteria;
   bookmarkedIds: ReadonlySet<number>;
   hiddenIds: ReadonlySet<number>;
   onOpenDetail: (game: BacklogGame) => void;
@@ -17,6 +19,7 @@ interface GameTableProps {
 
 export function GameTable({
   games,
+  criteria,
   bookmarkedIds,
   hiddenIds,
   onOpenDetail,
@@ -33,6 +36,7 @@ export function GameTable({
               <th className="px-4 py-3">게임 &amp; 개요</th>
               <th className="px-4 py-3">플레이 시간</th>
               <th className="px-4 py-3">메타크리틱</th>
+              <th className="hidden px-4 py-3 xl:table-cell">Steam 평가</th>
               <th className="px-4 py-3">가격</th>
               <th className="hidden px-4 py-3 sm:table-cell">장르</th>
               <th className="hidden px-4 py-3 lg:table-cell">출시일</th>
@@ -80,7 +84,7 @@ export function GameTable({
                           className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${
                             game.playtime_forever === 0
                               ? 'bg-sky-500/15 text-sky-300'
-                              : game.playtime_forever <= 60
+                              : game.playtime_forever <= (criteria?.max_playtime_mins ?? 60)
                                 ? 'bg-amber-500/15 text-amber-300'
                                 : 'bg-violet-500/15 text-violet-300'
                           }`}
@@ -89,7 +93,7 @@ export function GameTable({
                         </span>
                         {game.is_dormant_over_year && (
                           <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
-                            1년+
+                            {formatDormantBadge(criteria?.dormant_days, true)}
                           </span>
                         )}
                       </div>
@@ -104,6 +108,15 @@ export function GameTable({
                       url={game.metacritic_url}
                       status={game.metacritic_status}
                       size="sm"
+                    />
+                  </td>
+                  <td className="hidden px-4 py-3 whitespace-nowrap xl:table-cell">
+                    <ReviewAndPlatformBadges
+                      reviewPercent={game.steam_review_percent}
+                      reviewCount={game.steam_review_count}
+                      reviewLabel={game.steam_review_label}
+                      platforms={game.platforms}
+                      compact
                     />
                   </td>
                   <td className="px-4 py-3 whitespace-nowrap">
