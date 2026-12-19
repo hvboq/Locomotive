@@ -1,6 +1,8 @@
 import type {
   AuthMeResponse,
   BacklogResponse,
+  CacheDetailedStats,
+  CachePurgeResult,
   ConfigResponse,
   CreateJobResponse,
   JobDoneEvent,
@@ -63,6 +65,14 @@ export function fetchAuthMe(): Promise<AuthMeResponse> {
 
 export async function logout(): Promise<void> {
   await requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+}
+
+export function fetchCacheStats(): Promise<CacheDetailedStats> {
+  return requestJson<CacheDetailedStats>('/api/cache/stats');
+}
+
+export function purgeExpiredCache(): Promise<CachePurgeResult> {
+  return requestJson<CachePurgeResult>('/api/cache/purge-expired', { method: 'POST' });
 }
 
 export interface FetchBacklogParams {
