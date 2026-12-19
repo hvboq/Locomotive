@@ -3,24 +3,42 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 
 use crate::error::AppError;
-use crate::models::PlayerProfile;
+use crate::models::{Platforms, PlayerProfile};
 
 pub const OK_TTL_SECS: i64 = 30 * 86_400;
 pub const DISCOUNT_TTL_SECS: i64 = 86_400;
 pub const NO_SCORE_TTL_SECS: i64 = 7 * 86_400;
 pub const PLAYER_TTL_SECS: i64 = 3_600;
-pub const CURRENT_OVERVIEW_VERSION: i64 = 1;
+pub const CURRENT_OVERVIEW_VERSION: i64 = 2;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CacheDetailedStats {
+    pub total_cached: i64,
+    pub with_score: i64,
+    pub without_score: i64,
+    pub discounted_cached: i64,
+    pub player_cached: i64,
+    pub oldest_fetched_at: Option<i64>,
+    pub newest_fetched_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CachePurgeResult {
+    pub deleted_metacritic: u64,
+    pub deleted_players: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct Db {
     pool: SqlitePool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CachedMetacritic {
     pub app_id: u32,
     pub metacritic_score: Option<u8>,
@@ -33,6 +51,10 @@ pub struct CachedMetacritic {
     pub price_initial_formatted: Option<String>,
     pub price_final_cents: Option<i64>,
     pub discount_percent: Option<u8>,
+    pub platforms: Option<Platforms>,
+    pub steam_review_percent: Option<u8>,
+    pub steam_review_count: Option<u32>,
+    pub steam_review_label: Option<String>,
     pub overview_version: i64,
     pub fetch_status: String,
     pub fetched_at: i64,
@@ -53,7 +75,9 @@ impl Db {
             if let Some(parent) = Path::new(database_path).parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent).map_err(|e| {
-                        AppError::Internal(format!("데이터베이스 디렉터리를 생성할 수 없습니다: {e}"))
+                        AppError::Internal(format!(
+                            "데이터베이스 디렉터리를 생성할 수 없습니다: {e}"
+                        ))
                     })?;
                 }
             }
@@ -98,6 +122,12 @@ impl Db {
                 price_initial_formatted TEXT,
                 price_final_cents INTEGER,
                 discount_percent INTEGER,
+                platforms_windows INTEGER,
+                platforms_mac INTEGER,
+                platforms_linux INTEGER,
+                steam_review_percent INTEGER,
+                steam_review_count INTEGER,
+                steam_review_label TEXT,
                 overview_version INTEGER NOT NULL DEFAULT 0,
                 fetch_status TEXT NOT NULL,
                 fetched_at INTEGER NOT NULL
@@ -125,20 +155,23 @@ impl Db {
             ("price_initial_formatted", "TEXT"),
             ("price_final_cents", "INTEGER"),
             ("discount_percent", "INTEGER"),
+            ("platforms_windows", "INTEGER"),
+            ("platforms_mac", "INTEGER"),
+            ("platforms_linux", "INTEGER"),
+            ("steam_review_percent", "INTEGER"),
+            ("steam_review_count", "INTEGER"),
+            ("steam_review_label", "TEXT"),
             ("overview_version", "INTEGER NOT NULL DEFAULT 0"),
         ];
 
         for &(col_name, col_type) in migrations {
             if !existing_columns.contains(col_name) {
                 let sql = format!("ALTER TABLE metacritic_cache ADD COLUMN {col_name} {col_type}");
-                sqlx::query(&sql)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| {
-                        AppError::Internal(format!(
-                            "metacritic_cache 컬럼({col_name}) 마이그레이션 실패: {e}"
-                        ))
-                    })?;
+                sqlx::query(&sql).execute(&self.pool).await.map_err(|e| {
+                    AppError::Internal(format!(
+                        "metacritic_cache 컬럼({col_name}) 마이그레이션 실패: {e}"
+                    ))
+                })?;
             }
         }
 
@@ -173,7 +206,7 @@ impl Db {
 
         for chunk in app_ids.chunks(500) {
             let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-                "SELECT app_id, metacritic_score, metacritic_url, genres_json, release_date, short_description, is_free, price_formatted, price_initial_formatted, price_final_cents, discount_percent, overview_version, fetch_status, fetched_at FROM metacritic_cache WHERE app_id IN (",
+                "SELECT app_id, metacritic_score, metacritic_url, genres_json, release_date, short_description, is_free, price_formatted, price_initial_formatted, price_final_cents, discount_percent, platforms_windows, platforms_mac, platforms_linux, steam_review_percent, steam_review_count, steam_review_label, overview_version, fetch_status, fetched_at FROM metacritic_cache WHERE app_id IN (",
             );
             let mut separated = qb.separated(", ");
             for &app_id in chunk {
@@ -217,8 +250,7 @@ impl Db {
                 let metacritic_score = score_raw.and_then(|s| u8::try_from(s).ok());
                 let metacritic_url: Option<String> = row.get("metacritic_url");
                 let genres_json: String = row.get("genres_json");
-                let genres: Vec<String> =
-                    serde_json::from_str(&genres_json).unwrap_or_default();
+                let genres: Vec<String> = serde_json::from_str(&genres_json).unwrap_or_default();
                 let release_date: Option<String> = row.get("release_date");
                 let short_description: Option<String> = row.get("short_description");
                 let is_free_raw: Option<i64> = row.get("is_free");
@@ -226,6 +258,25 @@ impl Db {
                 let price_formatted: Option<String> = row.get("price_formatted");
                 let price_initial_formatted: Option<String> = row.get("price_initial_formatted");
                 let price_final_cents: Option<i64> = row.get("price_final_cents");
+                let win_raw: Option<i64> = row.get("platforms_windows");
+                let mac_raw: Option<i64> = row.get("platforms_mac");
+                let linux_raw: Option<i64> = row.get("platforms_linux");
+                let platforms = if win_raw.is_some() || mac_raw.is_some() || linux_raw.is_some() {
+                    Some(Platforms {
+                        windows: win_raw.unwrap_or(0) != 0,
+                        mac: mac_raw.unwrap_or(0) != 0,
+                        linux: linux_raw.unwrap_or(0) != 0,
+                    })
+                } else {
+                    None
+                };
+                let steam_review_percent = row
+                    .get::<Option<i64>, _>("steam_review_percent")
+                    .and_then(|v| u8::try_from(v).ok());
+                let steam_review_count = row
+                    .get::<Option<i64>, _>("steam_review_count")
+                    .and_then(|v| u32::try_from(v).ok());
+                let steam_review_label: Option<String> = row.get("steam_review_label");
 
                 results.insert(
                     app_id,
@@ -241,6 +292,10 @@ impl Db {
                         price_initial_formatted,
                         price_final_cents,
                         discount_percent,
+                        platforms,
+                        steam_review_percent,
+                        steam_review_count,
+                        steam_review_label,
                         overview_version,
                         fetch_status,
                         fetched_at,
@@ -268,11 +323,17 @@ impl Db {
                 price_initial_formatted,
                 price_final_cents,
                 discount_percent,
+                platforms_windows,
+                platforms_mac,
+                platforms_linux,
+                steam_review_percent,
+                steam_review_count,
+                steam_review_label,
                 overview_version,
                 fetch_status,
                 fetched_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
             ON CONFLICT(app_id) DO UPDATE SET
                 metacritic_score = excluded.metacritic_score,
                 metacritic_url = excluded.metacritic_url,
@@ -284,6 +345,12 @@ impl Db {
                 price_initial_formatted = excluded.price_initial_formatted,
                 price_final_cents = excluded.price_final_cents,
                 discount_percent = excluded.discount_percent,
+                platforms_windows = excluded.platforms_windows,
+                platforms_mac = excluded.platforms_mac,
+                platforms_linux = excluded.platforms_linux,
+                steam_review_percent = excluded.steam_review_percent,
+                steam_review_count = excluded.steam_review_count,
+                steam_review_label = excluded.steam_review_label,
                 overview_version = excluded.overview_version,
                 fetch_status = excluded.fetch_status,
                 fetched_at = excluded.fetched_at
@@ -300,6 +367,12 @@ impl Db {
         .bind(&entry.price_initial_formatted)
         .bind(entry.price_final_cents)
         .bind(entry.discount_percent.map(i64::from))
+        .bind(entry.platforms.map(|p| i64::from(p.windows)))
+        .bind(entry.platforms.map(|p| i64::from(p.mac)))
+        .bind(entry.platforms.map(|p| i64::from(p.linux)))
+        .bind(entry.steam_review_percent.map(i64::from))
+        .bind(entry.steam_review_count.map(i64::from))
+        .bind(&entry.steam_review_label)
         .bind(entry.overview_version)
         .bind(&entry.fetch_status)
         .bind(entry.fetched_at)
@@ -388,6 +461,71 @@ impl Db {
 
         Ok((row.get("total_cached"), row.get("with_score")))
     }
+
+    pub async fn detailed_cache_stats(&self) -> Result<CacheDetailedStats, AppError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                COUNT(*) AS total_cached,
+                COALESCE(SUM(CASE WHEN metacritic_score IS NOT NULL THEN 1 ELSE 0 END), 0) AS with_score,
+                COALESCE(SUM(CASE WHEN metacritic_score IS NULL THEN 1 ELSE 0 END), 0) AS without_score,
+                COALESCE(SUM(CASE WHEN COALESCE(discount_percent, 0) > 0 THEN 1 ELSE 0 END), 0) AS discounted_cached,
+                MIN(fetched_at) AS oldest_fetched_at,
+                MAX(fetched_at) AS newest_fetched_at
+            FROM metacritic_cache
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("캐시 상세 통계 조회 실패: {e}")))?;
+
+        let player_row = sqlx::query("SELECT COUNT(*) AS player_cached FROM player_cache")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("플레이어 캐시 통계 조회 실패: {e}")))?;
+
+        Ok(CacheDetailedStats {
+            total_cached: row.get("total_cached"),
+            with_score: row.get("with_score"),
+            without_score: row.get("without_score"),
+            discounted_cached: row.get("discounted_cached"),
+            player_cached: player_row.get("player_cached"),
+            oldest_fetched_at: row.get("oldest_fetched_at"),
+            newest_fetched_at: row.get("newest_fetched_at"),
+        })
+    }
+
+    pub async fn purge_expired(&self, now: i64) -> Result<CachePurgeResult, AppError> {
+        let deleted_metacritic = sqlx::query(
+            r#"
+            DELETE FROM metacritic_cache
+            WHERE overview_version < ?5
+               OR (COALESCE(discount_percent, 0) > 0 AND (?1 - fetched_at) > ?2)
+               OR (fetch_status = 'ok' AND (?1 - fetched_at) > ?3)
+               OR (fetch_status != 'ok' AND (?1 - fetched_at) > ?4)
+            "#,
+        )
+        .bind(now)
+        .bind(DISCOUNT_TTL_SECS)
+        .bind(OK_TTL_SECS)
+        .bind(NO_SCORE_TTL_SECS)
+        .bind(CURRENT_OVERVIEW_VERSION)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("메타크리틱 캐시 만료 정리 실패: {e}")))?;
+
+        let deleted_players = sqlx::query("DELETE FROM player_cache WHERE (?1 - fetched_at) > ?2")
+            .bind(now)
+            .bind(PLAYER_TTL_SECS)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("플레이어 캐시 만료 정리 실패: {e}")))?;
+
+        Ok(CachePurgeResult {
+            deleted_metacritic: deleted_metacritic.rows_affected(),
+            deleted_players: deleted_players.rows_affected(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -411,6 +549,14 @@ mod tests {
             price_initial_formatted: None,
             price_final_cents: Some(1_100_000),
             discount_percent: Some(0),
+            platforms: Some(Platforms {
+                windows: true,
+                mac: false,
+                linux: true,
+            }),
+            steam_review_percent: Some(98),
+            steam_review_count: Some(394119),
+            steam_review_label: Some("압도적으로 긍정적".to_string()),
             overview_version: CURRENT_OVERVIEW_VERSION,
             fetch_status: "ok".to_string(),
             fetched_at: now - 100,
@@ -427,6 +573,10 @@ mod tests {
             price_initial_formatted: None,
             price_final_cents: Some(0),
             discount_percent: Some(0),
+            platforms: None,
+            steam_review_percent: None,
+            steam_review_count: None,
+            steam_review_label: None,
             overview_version: CURRENT_OVERVIEW_VERSION,
             fetch_status: "no_score".to_string(),
             fetched_at: now - NO_SCORE_TTL_SECS - 1,
@@ -443,7 +593,11 @@ mod tests {
             price_initial_formatted: None,
             price_final_cents: None,
             discount_percent: None,
-            overview_version: 0,
+            platforms: None,
+            steam_review_percent: None,
+            steam_review_count: None,
+            steam_review_label: None,
+            overview_version: 1,
             fetch_status: "ok".to_string(),
             fetched_at: now - 10,
         };
@@ -459,6 +613,14 @@ mod tests {
             price_initial_formatted: None,
             price_final_cents: Some(550_000),
             discount_percent: Some(0),
+            platforms: Some(Platforms {
+                windows: true,
+                mac: true,
+                linux: false,
+            }),
+            steam_review_percent: Some(99),
+            steam_review_count: Some(250000),
+            steam_review_label: Some("압도적으로 긍정적".to_string()),
             overview_version: CURRENT_OVERVIEW_VERSION,
             fetch_status: "no_score".to_string(),
             fetched_at: now - 60,
@@ -508,6 +670,10 @@ mod tests {
             price_initial_formatted: Some("₩ 11,000".to_string()),
             price_final_cents: Some(220_000),
             discount_percent: Some(80),
+            platforms: None,
+            steam_review_percent: None,
+            steam_review_count: None,
+            steam_review_label: None,
             overview_version: CURRENT_OVERVIEW_VERSION,
             fetch_status: "ok".to_string(),
             fetched_at: now - DISCOUNT_TTL_SECS - 1,
@@ -597,5 +763,171 @@ mod tests {
                 .expect("expired player"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn detailed_stats_on_empty_cache() {
+        let db = Db::connect(":memory:").await.expect("connect in-memory db");
+
+        let stats = db.detailed_cache_stats().await.expect("detailed stats");
+        assert_eq!(stats.total_cached, 0);
+        assert_eq!(stats.with_score, 0);
+        assert_eq!(stats.without_score, 0);
+        assert_eq!(stats.discounted_cached, 0);
+        assert_eq!(stats.player_cached, 0);
+        assert_eq!(stats.oldest_fetched_at, None);
+        assert_eq!(stats.newest_fetched_at, None);
+
+        let purged = db.purge_expired(1_700_000_000).await.expect("purge");
+        assert_eq!(purged.deleted_metacritic, 0);
+        assert_eq!(purged.deleted_players, 0);
+    }
+
+    #[tokio::test]
+    async fn detailed_stats_and_purge_expired_rows() {
+        let db = Db::connect(":memory:").await.expect("connect in-memory db");
+        let now = 1_700_000_000;
+
+        let base = CachedMetacritic {
+            app_id: 0,
+            metacritic_score: None,
+            metacritic_url: None,
+            genres: Vec::new(),
+            release_date: None,
+            short_description: None,
+            is_free: None,
+            price_formatted: None,
+            price_initial_formatted: None,
+            price_final_cents: None,
+            discount_percent: None,
+            platforms: None,
+            steam_review_percent: None,
+            steam_review_count: None,
+            steam_review_label: None,
+            overview_version: CURRENT_OVERVIEW_VERSION,
+            fetch_status: "ok".to_string(),
+            fetched_at: now,
+        };
+
+        // Expired discount row: purged by the short discount TTL.
+        let expired_discount = CachedMetacritic {
+            app_id: 620,
+            metacritic_score: Some(95),
+            discount_percent: Some(80),
+            fetched_at: now - DISCOUNT_TTL_SECS - 1,
+            ..base.clone()
+        };
+        // Fresh discount row: survives the purge.
+        let fresh_discount = CachedMetacritic {
+            app_id: 1245620,
+            metacritic_score: Some(94),
+            discount_percent: Some(80),
+            fetched_at: now - 60,
+            ..base.clone()
+        };
+        // Legacy overview version row: purged unconditionally.
+        let legacy_row = CachedMetacritic {
+            app_id: 2923300,
+            metacritic_score: Some(88),
+            overview_version: 1,
+            fetched_at: now - 10,
+            ..base.clone()
+        };
+        // Fresh ok row: survives the purge.
+        let fresh_ok = CachedMetacritic {
+            app_id: 1794680,
+            metacritic_score: Some(95),
+            discount_percent: Some(0),
+            fetched_at: now - 30,
+            ..base.clone()
+        };
+        // Expired no-score row: purged by the no-score TTL.
+        let expired_no_score = CachedMetacritic {
+            app_id: 440,
+            fetch_status: "no_score".to_string(),
+            fetched_at: now - NO_SCORE_TTL_SECS - 1,
+            ..base.clone()
+        };
+
+        for entry in [
+            &expired_discount,
+            &fresh_discount,
+            &legacy_row,
+            &fresh_ok,
+            &expired_no_score,
+        ] {
+            db.upsert_metacritic(entry).await.expect("upsert entry");
+        }
+
+        let player_old = PlayerProfile {
+            steam_id: "76561198000000001".to_string(),
+            persona_name: "Old Cache".to_string(),
+            avatar_url: "https://example.com/old.jpg".to_string(),
+            profile_url: "https://steamcommunity.com/profiles/76561198000000001".to_string(),
+            is_demo: false,
+        };
+        let player_fresh = PlayerProfile {
+            steam_id: "76561198000000002".to_string(),
+            persona_name: "Fresh Cache".to_string(),
+            avatar_url: "https://example.com/fresh.jpg".to_string(),
+            profile_url: "https://steamcommunity.com/profiles/76561198000000002".to_string(),
+            is_demo: false,
+        };
+        db.upsert_player(&player_old, now - PLAYER_TTL_SECS - 100)
+            .await
+            .expect("upsert old player");
+        db.upsert_player(&player_fresh, now)
+            .await
+            .expect("upsert fresh player");
+
+        let stats = db.detailed_cache_stats().await.expect("detailed stats");
+        assert_eq!(stats.total_cached, 5);
+        assert_eq!(stats.with_score, 4);
+        assert_eq!(stats.without_score, 1);
+        assert_eq!(stats.discounted_cached, 2);
+        assert_eq!(stats.player_cached, 2);
+        assert_eq!(stats.oldest_fetched_at, Some(now - NO_SCORE_TTL_SECS - 1));
+        assert_eq!(stats.newest_fetched_at, Some(now - 10));
+
+        let purged = db.purge_expired(now).await.expect("purge expired");
+        assert_eq!(
+            purged,
+            CachePurgeResult {
+                deleted_metacritic: 3,
+                deleted_players: 1,
+            }
+        );
+
+        // Fresh rows remain, expired rows are gone.
+        let remaining = db
+            .get_cached_metacritic_batch(&[620, 1245620, 2923300, 1794680, 440], now + 1)
+            .await
+            .expect("batch after purge");
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains_key(&1245620));
+        assert!(remaining.contains_key(&1794680));
+        assert!(!remaining.contains_key(&620));
+        assert!(!remaining.contains_key(&2923300));
+        assert!(!remaining.contains_key(&440));
+
+        assert!(db
+            .get_cached_player(&player_old.steam_id, now + 1)
+            .await
+            .expect("old player")
+            .is_none());
+        assert!(db
+            .get_cached_player(&player_fresh.steam_id, now + 1)
+            .await
+            .expect("fresh player")
+            .is_some());
+
+        let after = db.detailed_cache_stats().await.expect("stats after purge");
+        assert_eq!(after.total_cached, 2);
+        assert_eq!(after.with_score, 2);
+        assert_eq!(after.without_score, 0);
+        assert_eq!(after.discounted_cached, 1);
+        assert_eq!(after.player_cached, 1);
+        assert_eq!(after.oldest_fetched_at, Some(now - 60));
+        assert_eq!(after.newest_fetched_at, Some(now - 30));
     }
 }

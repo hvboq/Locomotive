@@ -41,9 +41,7 @@ impl AppConfig {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| {
-                warn!(
-                    "SESSION_SECRET is not set; generating an ephemeral secret for this runtime"
-                );
+                warn!("SESSION_SECRET is not set; generating an ephemeral secret for this runtime");
                 format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
             });
 

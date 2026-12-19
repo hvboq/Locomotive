@@ -11,11 +11,14 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::db::{now_unix_secs, CachedMetacritic, Db, CURRENT_OVERVIEW_VERSION};
-use crate::models::{JobDoneEvent, JobStatusEvent, MetacriticItemEvent, MetacriticStatus};
-use crate::steam::{SteamClient, StoreMetacriticFetch};
+use crate::models::{
+    JobDoneEvent, JobStatusEvent, MetacriticItemEvent, MetacriticStatus, Platforms,
+};
+use crate::steam::{SteamClient, SteamReviewSummary, StoreMetacriticFetch};
 
 const MAX_JOB_APP_IDS: usize = 2000;
 const JOB_TTL_SECS: u64 = 600;
+const MAX_PENDING_JOBS: usize = 100;
 const REQUEST_MIN_GAP_MS: u64 = 350;
 const MAX_CONCURRENT_REQUESTS: usize = 2;
 const MAX_RATE_LIMIT_RETRIES: usize = 2;
@@ -48,6 +51,10 @@ struct FetchedItem {
     price_initial_formatted: Option<String>,
     price_final_cents: Option<i64>,
     discount_percent: Option<u8>,
+    platforms: Option<Platforms>,
+    steam_review_percent: Option<u8>,
+    steam_review_count: Option<u32>,
+    steam_review_label: Option<String>,
     status: MetacriticStatus,
     cached: bool,
 }
@@ -80,6 +87,10 @@ impl FetchedItem {
             price_initial_formatted: entry.price_initial_formatted.clone(),
             price_final_cents: entry.price_final_cents,
             discount_percent: entry.discount_percent,
+            platforms: entry.platforms,
+            steam_review_percent: entry.steam_review_percent,
+            steam_review_count: entry.steam_review_count,
+            steam_review_label: entry.steam_review_label.clone(),
             status,
             cached: true,
         }
@@ -98,6 +109,10 @@ impl FetchedItem {
             price_initial_formatted: None,
             price_final_cents: None,
             discount_percent: None,
+            platforms: None,
+            steam_review_percent: None,
+            steam_review_count: None,
+            steam_review_label: None,
             status,
             cached: false,
         }
@@ -116,12 +131,25 @@ impl FetchedItem {
             price_initial_formatted: self.price_initial_formatted,
             price_final_cents: self.price_final_cents,
             discount_percent: self.discount_percent,
+            platforms: self.platforms,
+            steam_review_percent: self.steam_review_percent,
+            steam_review_count: self.steam_review_count,
+            steam_review_label: self.steam_review_label,
             status: self.status,
             cached: self.cached,
             completed,
             total,
         }
     }
+}
+
+struct WorkerContext {
+    force_refresh: bool,
+    reviews: Arc<HashMap<u32, SteamReviewSummary>>,
+    db: Db,
+    steam: SteamClient,
+    worker_tx: mpsc::Sender<WorkerMessage>,
+    sse_tx: mpsc::Sender<Result<Event, Infallible>>,
 }
 
 impl MetacriticJobManager {
@@ -158,6 +186,15 @@ impl MetacriticJobManager {
         let mut jobs = self.jobs.write().await;
         let now = Instant::now();
         jobs.retain(|_, existing| now.duration_since(existing.created_at).as_secs() < JOB_TTL_SECS);
+        // Cap pending jobs: evict the oldest until there is room, then insert.
+        while jobs.len() >= MAX_PENDING_JOBS {
+            let oldest_id = jobs
+                .iter()
+                .min_by_key(|(_, job)| job.created_at)
+                .map(|(id, _)| id.clone())
+                .expect("job map is non-empty when at capacity");
+            jobs.remove(&oldest_id);
+        }
         jobs.insert(job_id.clone(), job);
 
         (job_id, total)
@@ -212,15 +249,13 @@ impl MetacriticJobManager {
         true
     }
 
-    async fn fetch_single_app(
-        &self,
-        app_id: u32,
-        force_refresh: bool,
-        db: &Db,
-        steam: &SteamClient,
-        worker_tx: &mpsc::Sender<WorkerMessage>,
-        sse_tx: &mpsc::Sender<Result<Event, Infallible>>,
-    ) -> Option<FetchedItem> {
+    async fn fetch_single_app(&self, app_id: u32, ctx: &WorkerContext) -> Option<FetchedItem> {
+        let review_opt = ctx.reviews.get(&app_id);
+        let force_refresh = ctx.force_refresh;
+        let db = &ctx.db;
+        let steam = &ctx.steam;
+        let worker_tx = &ctx.worker_tx;
+        let sse_tx = &ctx.sse_tx;
         if !force_refresh {
             if let Ok(fresh_cache) = db
                 .get_cached_metacritic_batch(&[app_id], now_unix_secs())
@@ -293,6 +328,7 @@ impl MetacriticJobManager {
                     price_initial_formatted,
                     price_final_cents,
                     discount_percent,
+                    platforms,
                 }) => {
                     let fetch_status = if metacritic_score.is_some() {
                         "ok"
@@ -304,6 +340,10 @@ impl MetacriticJobManager {
                     } else {
                         MetacriticStatus::NoScore
                     };
+
+                    let steam_review_percent = review_opt.map(|r| r.percent_positive);
+                    let steam_review_count = review_opt.map(|r| r.review_count);
+                    let steam_review_label = review_opt.map(|r| r.review_score_label.clone());
 
                     let cache_entry = CachedMetacritic {
                         app_id,
@@ -317,6 +357,10 @@ impl MetacriticJobManager {
                         price_initial_formatted: price_initial_formatted.clone(),
                         price_final_cents,
                         discount_percent,
+                        platforms,
+                        steam_review_percent,
+                        steam_review_count,
+                        steam_review_label: steam_review_label.clone(),
                         overview_version: CURRENT_OVERVIEW_VERSION,
                         fetch_status: fetch_status.to_string(),
                         fetched_at: now_unix_secs(),
@@ -337,11 +381,19 @@ impl MetacriticJobManager {
                         price_initial_formatted,
                         price_final_cents,
                         discount_percent,
+                        platforms,
+                        steam_review_percent,
+                        steam_review_count,
+                        steam_review_label,
                         status,
                         cached: false,
                     });
                 }
                 Ok(StoreMetacriticFetch::NotFound) => {
+                    let steam_review_percent = review_opt.map(|r| r.percent_positive);
+                    let steam_review_count = review_opt.map(|r| r.review_count);
+                    let steam_review_label = review_opt.map(|r| r.review_score_label.clone());
+
                     let cache_entry = CachedMetacritic {
                         app_id,
                         metacritic_score: None,
@@ -354,6 +406,10 @@ impl MetacriticJobManager {
                         price_initial_formatted: None,
                         price_final_cents: None,
                         discount_percent: None,
+                        platforms: None,
+                        steam_review_percent,
+                        steam_review_count,
+                        steam_review_label: steam_review_label.clone(),
                         overview_version: CURRENT_OVERVIEW_VERSION,
                         fetch_status: "not_found".to_string(),
                         fetched_at: now_unix_secs(),
@@ -362,10 +418,12 @@ impl MetacriticJobManager {
                         warn!("Failed to cache not_found for app_id={app_id}: {:?}", err);
                     }
 
-                    return Some(FetchedItem::empty_with_status(
-                        app_id,
-                        MetacriticStatus::NoScore,
-                    ));
+                    return Some(FetchedItem {
+                        steam_review_percent,
+                        steam_review_count,
+                        steam_review_label,
+                        ..FetchedItem::empty_with_status(app_id, MetacriticStatus::NoScore)
+                    });
                 }
                 Err(err) => {
                     warn!("Metacritic lookup failed for app_id={app_id}: {:?}", err);
@@ -435,6 +493,13 @@ impl MetacriticJobManager {
             }
 
             if !uncached_ids.is_empty() {
+                let uncached_slice: Vec<u32> = uncached_ids.iter().copied().collect();
+                let reviews_map = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    map = steam.fetch_steam_reviews_batch(&uncached_slice) => Arc::new(map),
+                };
+
                 let worker_count = MAX_CONCURRENT_REQUESTS.min(uncached_ids.len());
                 let queue = Arc::new(Mutex::new(uncached_ids));
                 let (worker_tx, mut worker_rx) = mpsc::channel::<WorkerMessage>(32);
@@ -443,15 +508,18 @@ impl MetacriticJobManager {
                 for _ in 0..worker_count {
                     let q = Arc::clone(&queue);
                     let mgr = manager.clone();
-                    let db_clone = db.clone();
-                    let steam_clone = steam.clone();
-                    let wtx = worker_tx.clone();
-                    let stx = tx.clone();
-                    let force_refresh = job.force_refresh;
+                    let ctx = WorkerContext {
+                        force_refresh: job.force_refresh,
+                        reviews: Arc::clone(&reviews_map),
+                        db: db.clone(),
+                        steam: steam.clone(),
+                        worker_tx: worker_tx.clone(),
+                        sse_tx: tx.clone(),
+                    };
 
                     workers.spawn(async move {
                         loop {
-                            if stx.is_closed() {
+                            if ctx.sse_tx.is_closed() {
                                 break;
                             }
                             let next_id = { q.lock().await.pop_front() };
@@ -459,21 +527,11 @@ impl MetacriticJobManager {
                                 break;
                             };
 
-                            let Some(item) = mgr
-                                .fetch_single_app(
-                                    app_id,
-                                    force_refresh,
-                                    &db_clone,
-                                    &steam_clone,
-                                    &wtx,
-                                    &stx,
-                                )
-                                .await
-                            else {
+                            let Some(item) = mgr.fetch_single_app(app_id, &ctx).await else {
                                 break;
                             };
 
-                            if wtx.send(WorkerMessage::Item(item)).await.is_err() {
+                            if ctx.worker_tx.send(WorkerMessage::Item(item)).await.is_err() {
                                 break;
                             }
                         }
@@ -561,4 +619,60 @@ async fn send_json_event<T: serde::Serialize>(
     let json = serde_json::to_string(payload).map_err(|_| ())?;
     let event = Event::default().event(event_name).data(json);
     tx.send(Ok(event)).await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn create_job_dedups_app_ids_preserving_order() {
+        let manager = MetacriticJobManager::new();
+
+        let (job_id, total) = manager.create_job(vec![7, 3, 7, 9, 3, 11], false).await;
+        assert_eq!(total, 4);
+        let job = manager.get_job(&job_id).await.expect("job stored");
+        assert_eq!(job.app_ids, vec![7, 3, 9, 11]);
+        assert!(!job.force_refresh);
+
+        let (empty_id, empty_total) = manager.create_job(Vec::new(), true).await;
+        assert_eq!(empty_total, 0);
+        let empty_job = manager.get_job(&empty_id).await.expect("empty job stored");
+        assert!(empty_job.app_ids.is_empty());
+        assert!(empty_job.force_refresh);
+    }
+
+    #[tokio::test]
+    async fn create_job_evicts_oldest_job_when_pending_full() {
+        let manager = MetacriticJobManager::new();
+        let mut job_ids = Vec::new();
+        for i in 0..MAX_PENDING_JOBS {
+            // Distinct created_at values so eviction order is deterministic.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let (id, _) = manager.create_job(vec![i as u32], false).await;
+            job_ids.push(id);
+        }
+
+        // The map sits exactly at capacity right before the overflow insert.
+        for id in &job_ids {
+            assert!(manager.get_job(id).await.is_some());
+        }
+
+        let (overflow_id, _) = manager.create_job(vec![u32::MAX], false).await;
+        assert!(
+            manager.get_job(&job_ids[0]).await.is_none(),
+            "oldest job should be evicted"
+        );
+        assert!(
+            manager.get_job(&job_ids[1]).await.is_some(),
+            "second-oldest job should remain"
+        );
+        let mid = job_ids.len() / 2;
+        assert!(manager.get_job(&job_ids[mid]).await.is_some());
+        assert!(manager
+            .get_job(&job_ids[MAX_PENDING_JOBS - 1])
+            .await
+            .is_some());
+        assert!(manager.get_job(&overflow_id).await.is_some());
+    }
 }

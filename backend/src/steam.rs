@@ -1,15 +1,21 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tracing::warn;
 use url::Url;
 
 use crate::auth::is_valid_steam_id64;
 use crate::error::AppError;
-use crate::models::{PlayerProfile, PlaytimeBucket};
+use crate::models::{BacklogCriteria, Platforms, PlayerProfile, PlaytimeBucket};
 
-pub const ONE_YEAR_SECS: i64 = 365 * 86_400;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteamReviewSummary {
+    pub percent_positive: u8,
+    pub review_count: u32,
+    pub review_score_label: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SteamIdentifier {
@@ -59,6 +65,7 @@ pub enum StoreMetacriticFetch {
         price_initial_formatted: Option<String>,
         price_final_cents: Option<i64>,
         discount_percent: Option<u8>,
+        platforms: Option<Platforms>,
     },
     NotFound,
     RateLimited {
@@ -197,8 +204,10 @@ pub fn parse_steam_input(raw: &str) -> Result<SteamIdentifier, AppError> {
 pub fn filter_backlog_games(
     owned: Vec<SteamOwnedGame>,
     now: i64,
+    criteria: BacklogCriteria,
 ) -> (Vec<FilteredGame>, BacklogCounts) {
     let total_owned_games = owned.len();
+    let dormant_secs = i64::from(criteria.dormant_days) * 86_400;
     let mut unplayed_count = 0usize;
     let mut under_one_hour_count = 0usize;
     let mut dormant_over_year_count = 0usize;
@@ -214,18 +223,18 @@ pub fn filter_backlog_games(
         // Games with playtime > 0 and rtime_last_played == 0 predate Valve's timestamp tracking (~2019).
         let is_dormant_over_year = game.playtime_forever > 0
             && match last_played_at {
-                Some(ts) => now.saturating_sub(ts) >= ONE_YEAR_SECS,
+                Some(ts) => now.saturating_sub(ts) >= dormant_secs,
                 None => true,
             };
 
-        if game.playtime_forever > 60 && !is_dormant_over_year {
+        if game.playtime_forever > criteria.max_playtime_mins && !is_dormant_over_year {
             continue;
         }
 
         let bucket = if game.playtime_forever == 0 {
             unplayed_count += 1;
             PlaytimeBucket::Unplayed
-        } else if game.playtime_forever <= 60 {
+        } else if game.playtime_forever <= criteria.max_playtime_mins {
             under_one_hour_count += 1;
             PlaytimeBucket::UnderOneHour
         } else {
@@ -309,8 +318,10 @@ fn strip_simple_html_tags(raw: &str) -> String {
     while i < raw.len() {
         if raw.as_bytes()[i] == b'<' {
             let next_byte = raw.as_bytes().get(i + 1).copied();
-            let looks_like_tag =
-                matches!(next_byte, Some(b'/') | Some(b'a'..=b'z') | Some(b'A'..=b'Z'));
+            let looks_like_tag = matches!(
+                next_byte,
+                Some(b'/') | Some(b'a'..=b'z') | Some(b'A'..=b'Z')
+            );
             if looks_like_tag {
                 if let Some(rel_end) = raw[i..].find('>') {
                     out.push(' ');
@@ -379,7 +390,10 @@ pub fn clean_store_description(raw: &str) -> String {
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub fn parse_appdetails_response(app_id: u32, body: &str) -> Result<StoreMetacriticFetch, AppError> {
+pub fn parse_appdetails_response(
+    app_id: u32,
+    body: &str,
+) -> Result<StoreMetacriticFetch, AppError> {
     let root: HashMap<String, Value> = serde_json::from_str(body).map_err(|e| {
         AppError::SteamUpstream(format!(
             "Steam Store appdetails 응답 파싱 실패 (app_id={app_id}): {e}"
@@ -410,6 +424,7 @@ pub fn parse_appdetails_response(app_id: u32, body: &str) -> Result<StoreMetacri
             price_initial_formatted: None,
             price_final_cents: None,
             discount_percent: None,
+            platforms: None,
         });
     };
 
@@ -426,6 +441,7 @@ pub fn parse_appdetails_response(app_id: u32, body: &str) -> Result<StoreMetacri
             price_initial_formatted: None,
             price_final_cents: None,
             discount_percent: None,
+            platforms: None,
         });
     };
 
@@ -493,6 +509,15 @@ pub fn parse_appdetails_response(app_id: u32, body: &str) -> Result<StoreMetacri
             (None, None, None, None)
         };
 
+    let platforms = obj
+        .get("platforms")
+        .and_then(Value::as_object)
+        .map(|p| Platforms {
+            windows: p.get("windows").and_then(Value::as_bool).unwrap_or(false),
+            mac: p.get("mac").and_then(Value::as_bool).unwrap_or(false),
+            linux: p.get("linux").and_then(Value::as_bool).unwrap_or(false),
+        });
+
     Ok(StoreMetacriticFetch::Found {
         metacritic_score,
         metacritic_url,
@@ -504,11 +529,80 @@ pub fn parse_appdetails_response(app_id: u32, body: &str) -> Result<StoreMetacri
         price_initial_formatted,
         price_final_cents,
         discount_percent,
+        platforms,
     })
 }
 
+pub fn parse_store_browse_reviews(body: &str) -> HashMap<u32, SteamReviewSummary> {
+    let mut result = HashMap::new();
+    let Ok(root) = serde_json::from_str::<Value>(body) else {
+        return result;
+    };
+
+    let Some(items) = root
+        .get("response")
+        .and_then(|r| r.get("store_items"))
+        .and_then(Value::as_array)
+    else {
+        return result;
+    };
+
+    for item in items {
+        let Some(app_id) = item
+            .get("appid")
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+        else {
+            continue;
+        };
+
+        let Some(summary) = item
+            .get("reviews")
+            .and_then(|r| r.get("summary_filtered"))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+
+        let review_count = summary
+            .get("review_count")
+            .and_then(Value::as_u64)
+            .and_then(|c| u32::try_from(c).ok())
+            .unwrap_or(0);
+        let percent_positive = summary
+            .get("percent_positive")
+            .and_then(Value::as_u64)
+            .and_then(|p| u8::try_from(p).ok());
+        let review_score_label = summary
+            .get("review_score_label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if review_count > 0 {
+            if let (Some(percent_positive), Some(review_score_label)) =
+                (percent_positive, review_score_label)
+            {
+                result.insert(
+                    app_id,
+                    SteamReviewSummary {
+                        percent_positive,
+                        review_count,
+                        review_score_label,
+                    },
+                );
+            }
+        }
+    }
+
+    result
+}
+
 pub fn header_image_url(app_id: u32) -> String {
-    format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg")
+    format!(
+        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg"
+    )
 }
 
 pub fn store_url(app_id: u32) -> String {
@@ -538,9 +632,7 @@ impl SteamClient {
     }
 
     fn require_api_key(&self) -> Result<&str, AppError> {
-        self.api_key
-            .as_deref()
-            .ok_or(AppError::SteamApiKeyMissing)
+        self.api_key.as_deref().ok_or(AppError::SteamApiKeyMissing)
     }
 
     pub async fn resolve_steam_id(&self, raw_input: &str) -> Result<String, AppError> {
@@ -555,12 +647,10 @@ impl SteamClient {
                     .append_pair("key", api_key)
                     .append_pair("vanityurl", &vanity);
 
-                let resp = self
-                    .http
-                    .get(url)
-                    .send()
-                    .await
-                    .map_err(|e| AppError::SteamUpstream(format!("Steam API 호출 실패: {e}")))?;
+                let resp =
+                    self.http.get(url).send().await.map_err(|e| {
+                        AppError::SteamUpstream(format!("Steam API 호출 실패: {e}"))
+                    })?;
 
                 if !resp.status().is_success() {
                     return Err(AppError::SteamUpstream(format!(
@@ -590,9 +680,8 @@ impl SteamClient {
 
     pub async fn get_player_summary(&self, steam_id: &str) -> Result<PlayerProfile, AppError> {
         let api_key = self.require_api_key()?;
-        let mut url =
-            Url::parse("https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/")
-                .map_err(|e| AppError::Internal(format!("URL 생성 오류: {e}")))?;
+        let mut url = Url::parse("https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/")
+            .map_err(|e| AppError::Internal(format!("URL 생성 오류: {e}")))?;
         url.query_pairs_mut()
             .append_pair("key", api_key)
             .append_pair("steamids", steam_id);
@@ -611,9 +700,10 @@ impl SteamClient {
             )));
         }
 
-        let envelope: PlayerSummariesEnvelope = resp.json().await.map_err(|e| {
-            AppError::SteamUpstream(format!("Steam 프로필 응답 파싱 실패: {e}"))
-        })?;
+        let envelope: PlayerSummariesEnvelope = resp
+            .json()
+            .await
+            .map_err(|e| AppError::SteamUpstream(format!("Steam 프로필 응답 파싱 실패: {e}")))?;
 
         let player = envelope
             .response
@@ -637,9 +727,8 @@ impl SteamClient {
 
     pub async fn get_owned_games(&self, steam_id: &str) -> Result<Vec<SteamOwnedGame>, AppError> {
         let api_key = self.require_api_key()?;
-        let mut url =
-            Url::parse("https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/")
-                .map_err(|e| AppError::Internal(format!("URL 생성 오류: {e}")))?;
+        let mut url = Url::parse("https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/")
+            .map_err(|e| AppError::Internal(format!("URL 생성 오류: {e}")))?;
         url.query_pairs_mut()
             .append_pair("key", api_key)
             .append_pair("steamid", steam_id)
@@ -661,9 +750,10 @@ impl SteamClient {
             )));
         }
 
-        let envelope: OwnedGamesEnvelope = resp.json().await.map_err(|e| {
-            AppError::SteamUpstream(format!("Steam 보유 게임 응답 파싱 실패: {e}"))
-        })?;
+        let envelope: OwnedGamesEnvelope = resp
+            .json()
+            .await
+            .map_err(|e| AppError::SteamUpstream(format!("Steam 보유 게임 응답 파싱 실패: {e}")))?;
 
         // When "Game details" is private, Steam returns HTTP 200 with `{ "response": {} }`.
         if envelope.response.game_count.is_none() && envelope.response.games.is_none() {
@@ -683,14 +773,14 @@ impl SteamClient {
             .append_pair("appids", &app_id.to_string())
             .append_pair(
                 "filters",
-                "basic,price_overview,metacritic,genres,release_date",
+                "basic,price_overview,metacritic,genres,release_date,platforms",
             )
             .append_pair("cc", "kr")
             .append_pair("l", "korean");
 
         let resp = self
             .http
-            .get(url)
+            .get(url.clone())
             .send()
             .await
             .map_err(|e| AppError::SteamUpstream(format!("Steam Store API 요청 실패: {e}")))?;
@@ -704,6 +794,17 @@ impl SteamClient {
                 .unwrap_or(10);
             return Ok(StoreMetacriticFetch::RateLimited { retry_after_secs });
         }
+
+        // Transient 5xx from the Store: wait a second, then retry once.
+        let resp =
+            if resp.status().is_server_error() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                self.http.get(url).send().await.map_err(|e| {
+                    AppError::SteamUpstream(format!("Steam Store API 재시도 실패: {e}"))
+                })?
+            } else {
+                resp
+            };
 
         if !resp.status().is_success() {
             return Err(AppError::SteamUpstream(format!(
@@ -719,6 +820,77 @@ impl SteamClient {
 
         parse_appdetails_response(app_id, &body)
     }
+
+    pub async fn fetch_steam_reviews_batch(
+        &self,
+        app_ids: &[u32],
+    ) -> HashMap<u32, SteamReviewSummary> {
+        let mut combined = HashMap::new();
+        if app_ids.is_empty() {
+            return combined;
+        }
+
+        #[derive(Serialize)]
+        struct BrowseInput<'a> {
+            ids: Vec<BrowseId>,
+            context: BrowseContext<'a>,
+            data_request: BrowseDataRequest,
+        }
+        #[derive(Serialize)]
+        struct BrowseId {
+            appid: u32,
+        }
+        #[derive(Serialize)]
+        struct BrowseContext<'a> {
+            country_code: &'a str,
+            language: &'a str,
+        }
+        #[derive(Serialize)]
+        struct BrowseDataRequest {
+            include_reviews: bool,
+        }
+
+        for chunk in app_ids.chunks(50) {
+            let payload = BrowseInput {
+                ids: chunk.iter().map(|&appid| BrowseId { appid }).collect(),
+                context: BrowseContext {
+                    country_code: "KR",
+                    language: "koreana",
+                },
+                data_request: BrowseDataRequest {
+                    include_reviews: true,
+                },
+            };
+            let Ok(input_json) = serde_json::to_string(&payload) else {
+                continue;
+            };
+            let Ok(mut url) =
+                Url::parse("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
+            else {
+                continue;
+            };
+            url.query_pairs_mut().append_pair("input_json", &input_json);
+
+            match self.http.get(url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(body) = resp.text().await {
+                        combined.extend(parse_store_browse_reviews(&body));
+                    }
+                }
+                Ok(resp) => {
+                    warn!(
+                        status = %resp.status(),
+                        "IStoreBrowseService batch review lookup returned non-200 status"
+                    );
+                }
+                Err(err) => {
+                    warn!(error = %err, "IStoreBrowseService batch review lookup failed");
+                }
+            }
+        }
+
+        combined
+    }
 }
 
 pub fn demo_player_profile() -> PlayerProfile {
@@ -732,9 +904,8 @@ pub fn demo_player_profile() -> PlayerProfile {
 }
 
 pub fn demo_owned_games(now: i64) -> Vec<SteamOwnedGame> {
-    let days_ago = |days: i64| -> u64 {
-        u64::try_from(now.saturating_sub(days * 86_400)).unwrap_or(0)
-    };
+    let days_ago =
+        |days: i64| -> u64 { u64::try_from(now.saturating_sub(days * 86_400)).unwrap_or(0) };
 
     let entries: &[(u32, &str, u32, u64)] = &[
         // 12 unplayed games (0 min)
@@ -770,12 +941,14 @@ pub fn demo_owned_games(now: i64) -> Vec<SteamOwnedGame> {
 
     entries
         .iter()
-        .map(|&(appid, name, playtime_forever, rtime_last_played)| SteamOwnedGame {
-            appid,
-            name: Some(name.to_string()),
-            playtime_forever,
-            rtime_last_played,
-        })
+        .map(
+            |&(appid, name, playtime_forever, rtime_last_played)| SteamOwnedGame {
+                appid,
+                name: Some(name.to_string()),
+                playtime_forever,
+                rtime_last_played,
+            },
+        )
         .collect()
 }
 
@@ -811,7 +984,7 @@ mod tests {
     fn filter_backlog_games_boundaries() {
         let now = 1_750_000_000i64;
         let recent = u64::try_from(now - 364 * 86_400).unwrap();
-        let exact_one_year = u64::try_from(now - ONE_YEAR_SECS).unwrap();
+        let exact_one_year = u64::try_from(now - 365 * 86_400).unwrap();
         let very_old = u64::try_from(now - 500 * 86_400).unwrap();
 
         let games = vec![
@@ -859,7 +1032,8 @@ mod tests {
             },
         ];
 
-        let (filtered, counts) = filter_backlog_games(games, now);
+        let (filtered, counts) =
+            filter_backlog_games(games.clone(), now, BacklogCriteria::default());
         assert_eq!(counts.total_owned_games, 7);
         assert_eq!(counts.unplayed_count, 1);
         assert_eq!(counts.under_one_hour_count, 3);
@@ -889,6 +1063,17 @@ mod tests {
         assert_eq!(by_id[&7].bucket, PlaytimeBucket::DormantOverYear);
         assert!(by_id[&7].is_dormant_over_year);
         assert_eq!(by_id[&7].last_played_at, None);
+
+        // Custom criteria: 120m max playtime, 180d dormant
+        let custom = BacklogCriteria {
+            max_playtime_mins: 120,
+            dormant_days: 180,
+        };
+        let (custom_filtered, custom_counts) = filter_backlog_games(games, now, custom);
+        assert_eq!(custom_counts.unplayed_count, 1);
+        assert_eq!(custom_counts.under_one_hour_count, 5);
+        assert_eq!(custom_counts.dormant_over_year_count, 6);
+        assert_eq!(custom_filtered.len(), 7);
     }
 
     #[test]
@@ -907,6 +1092,7 @@ mod tests {
                         "initial_formatted": "₩ 11,000",
                         "final_formatted": "₩ 2,200"
                     },
+                    "platforms": {"windows": true, "mac": false, "linux": true},
                     "metacritic": {"score": 95, "url": "https://www.metacritic.com/game/pc/portal-2"},
                     "genres": [{"id": "1", "description": "액션"}, {"id": "25", "description": "어드벤처"}],
                     "release_date": {"coming_soon": false, "date": "2011년 4월 18일"}
@@ -920,12 +1106,19 @@ mod tests {
                 metacritic_url: Some("https://www.metacritic.com/game/pc/portal-2".to_string()),
                 genres: vec!["액션".to_string(), "어드벤처".to_string()],
                 release_date: Some("2011년 4월 18일".to_string()),
-                short_description: Some("'지속적 실험 계획'은 \"협동\" & 퍼즐을 지원합니다!".to_string()),
+                short_description: Some(
+                    "'지속적 실험 계획'은 \"협동\" & 퍼즐을 지원합니다!".to_string()
+                ),
                 is_free: Some(false),
                 price_formatted: Some("₩ 2,200".to_string()),
                 price_initial_formatted: Some("₩ 11,000".to_string()),
                 price_final_cents: Some(220_000),
                 discount_percent: Some(80),
+                platforms: Some(Platforms {
+                    windows: true,
+                    mac: false,
+                    linux: true,
+                }),
             }
         );
 
@@ -943,6 +1136,7 @@ mod tests {
                 price_initial_formatted: None,
                 price_final_cents: None,
                 discount_percent: None,
+                platforms: None,
             }
         );
 
@@ -970,6 +1164,7 @@ mod tests {
                 price_initial_formatted: None,
                 price_final_cents: Some(0),
                 discount_percent: Some(0),
+                platforms: None,
             }
         );
 
@@ -978,6 +1173,47 @@ mod tests {
             parse_appdetails_response(9999999, not_found).expect("parse not found"),
             StoreMetacriticFetch::NotFound
         );
+    }
+
+    #[test]
+    fn parse_store_browse_reviews_extracts_korean_labels() {
+        let body = r#"{
+            "response": {
+                "store_items": [
+                    {
+                        "appid": 620,
+                        "reviews": {
+                            "summary_filtered": {
+                                "review_count": 394119,
+                                "percent_positive": 98,
+                                "review_score_label": "압도적으로 긍정적"
+                            }
+                        }
+                    },
+                    {
+                        "appid": 999,
+                        "reviews": {
+                            "summary_filtered": {
+                                "review_count": 0,
+                                "percent_positive": 0,
+                                "review_score_label": ""
+                            }
+                        }
+                    }
+                ]
+            }
+        }"#;
+        let parsed = parse_store_browse_reviews(body);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed.get(&620),
+            Some(&SteamReviewSummary {
+                percent_positive: 98,
+                review_count: 394119,
+                review_score_label: "압도적으로 긍정적".to_string(),
+            })
+        );
+        assert!(!parsed.contains_key(&999));
     }
 
     #[test]

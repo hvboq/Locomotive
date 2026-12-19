@@ -15,6 +15,17 @@ export type MetacriticStatus =
   | 'rate_limited'
   | 'error';
 
+export interface Platforms {
+  windows: boolean;
+  mac: boolean;
+  linux: boolean;
+}
+
+export interface BacklogCriteria {
+  max_playtime_mins: number;
+  dormant_days: number;
+}
+
 export interface BacklogGame {
   app_id: number;
   name: string;
@@ -35,6 +46,10 @@ export interface BacklogGame {
   price_initial_formatted: string | null;
   price_final_cents: number | null;
   discount_percent: number | null;
+  platforms: Platforms | null;
+  steam_review_percent: number | null;
+  steam_review_count: number | null;
+  steam_review_label: string | null;
   metacritic_status: MetacriticStatus;
   cached: boolean;
 }
@@ -51,6 +66,7 @@ export interface BacklogStats {
 
 export interface BacklogResponse {
   player: PlayerProfile;
+  criteria: BacklogCriteria;
   stats: BacklogStats;
   games: BacklogGame[];
   pending_app_ids: number[];
@@ -84,6 +100,10 @@ export interface MetacriticItemEvent {
   price_initial_formatted: string | null;
   price_final_cents: number | null;
   discount_percent: number | null;
+  platforms: Platforms | null;
+  steam_review_percent: number | null;
+  steam_review_count: number | null;
+  steam_review_label: string | null;
   status: MetacriticStatus;
   cached: boolean;
   completed: number;
@@ -107,8 +127,10 @@ export interface JobDoneEvent {
 }
 
 export type SortOption =
+  | 'treasure_desc'
   | 'metacritic_desc'
   | 'metacritic_asc'
+  | 'steam_review_desc'
   | 'price_desc'
   | 'price_asc'
   | 'last_played_asc'
@@ -119,3 +141,18 @@ export type SortOption =
 export type BucketFilter = 'all' | PlaytimeBucket;
 
 export type ViewMode = 'grid' | 'table';
+
+export interface CacheDetailedStats {
+  total_cached: number;
+  with_score: number;
+  without_score: number;
+  discounted_cached: number;
+  player_cached: number;
+  oldest_fetched_at: number | null;
+  newest_fetched_at: number | null;
+}
+
+export interface CachePurgeResult {
+  deleted_metacritic: number;
+  deleted_players: number;
+}

@@ -1,6 +1,8 @@
 import type {
   AuthMeResponse,
   BacklogResponse,
+  CacheDetailedStats,
+  CachePurgeResult,
   ConfigResponse,
   CreateJobResponse,
   JobDoneEvent,
@@ -65,11 +67,21 @@ export async function logout(): Promise<void> {
   await requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
 }
 
+export function fetchCacheStats(): Promise<CacheDetailedStats> {
+  return requestJson<CacheDetailedStats>('/api/cache/stats');
+}
+
+export function purgeExpiredCache(): Promise<CachePurgeResult> {
+  return requestJson<CachePurgeResult>('/api/cache/purge-expired', { method: 'POST' });
+}
+
 export interface FetchBacklogParams {
   steamId?: string;
   input?: string;
   demo?: boolean;
   refreshCache?: boolean;
+  maxPlaytimeMins?: number;
+  dormantDays?: number;
 }
 
 export function fetchBacklog(params: FetchBacklogParams): Promise<BacklogResponse> {
@@ -78,6 +90,12 @@ export function fetchBacklog(params: FetchBacklogParams): Promise<BacklogRespons
   if (params.input) search.set('input', params.input);
   if (params.demo) search.set('demo', 'true');
   if (params.refreshCache) search.set('refresh_cache', 'true');
+  if (params.maxPlaytimeMins !== undefined) {
+    search.set('max_playtime_mins', String(params.maxPlaytimeMins));
+  }
+  if (params.dormantDays !== undefined) {
+    search.set('dormant_days', String(params.dormantDays));
+  }
 
   const qs = search.toString();
   return requestJson<BacklogResponse>(`/api/backlog${qs ? `?${qs}` : ''}`);
